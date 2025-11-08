@@ -12,7 +12,7 @@ use crate::{
     github::{
         PullRequest, PullRequestRequestReviewers, PullRequestState, PullRequestUpdate,
     },
-    message::{MessageSection, validate_commit_message},
+    message::{MessageSection, StackPrInfo, build_github_body, build_stack_section, validate_commit_message},
     output::{output, write_commit_title},
     utils::{parse_name_list, remove_all_parens, run_command},
 };
@@ -110,18 +110,56 @@ pub async fn diff(
 
     let mut message_on_prompt = "".to_string();
 
-    for (prepared_commit, pull_request_task) in
-        zip(prepared_commits.iter_mut(), pull_request_tasks.into_iter())
-    {
-        if result.is_err() {
-            break;
-        }
-
+    // Collect pull requests first
+    let mut pull_requests: Vec<Option<PullRequest>> = Vec::new();
+    for pull_request_task in pull_request_tasks.into_iter() {
         let pull_request = if let Some(task) = pull_request_task {
             Some(task.await??)
         } else {
             None
         };
+        pull_requests.push(pull_request);
+    }
+
+    // Build stack information for all commits
+    let stack_info: Vec<Vec<StackPrInfo>> = if prepared_commits.len() > 1 {
+        prepared_commits
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                prepared_commits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pc)| {
+                        let pr = pull_requests.get(i).and_then(|p| p.as_ref());
+                        let title = pc.message.get(&MessageSection::Title)
+                            .map(|t| t.clone())
+                            .unwrap_or_else(|| "(no title)".to_string());
+
+                        StackPrInfo {
+                            title,
+                            number: pc.pull_request_number,
+                            url: pc.pull_request_number.map(|n| config.pull_request_url(n)),
+                            state: pr.map(|p| match p.state {
+                                PullRequestState::Open => "open".to_string(),
+                                PullRequestState::Closed => if p.merge_commit.is_some() { "merged".to_string() } else { "closed".to_string() },
+                            }),
+                            is_current: i == idx,
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        vec![vec![]] // Empty stack info for single commits
+    };
+
+    for ((prepared_commit, pull_request), current_stack) in
+        zip(zip(prepared_commits.iter_mut(), pull_requests.into_iter()), stack_info.into_iter())
+    {
+        if result.is_err() {
+            break;
+        }
 
         write_commit_title(prepared_commit)?;
 
@@ -138,8 +176,79 @@ pub async fn diff(
             prepared_commit,
             master_base_oid,
             pull_request,
+            &current_stack,
         )
         .await;
+    }
+
+    // If this is a stack with multiple commits, update all PRs with correct stack info
+    // now that all PRs have been created and have their numbers
+    if prepared_commits.len() > 1 && result.is_ok() {
+        // Rebuild stack info with all the updated PR numbers
+        let updated_stack_info: Vec<Vec<StackPrInfo>> = prepared_commits
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| {
+                prepared_commits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pc)| {
+                        let title = pc.message.get(&MessageSection::Title)
+                            .map(|t| t.clone())
+                            .unwrap_or_else(|| "(no title)".to_string());
+
+                        StackPrInfo {
+                            title,
+                            number: pc.pull_request_number,
+                            url: pc.pull_request_number.map(|n| config.pull_request_url(n)),
+                            state: Some("open".to_string()), // All are open since we just created/updated them
+                            is_current: i == idx,
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // Update each PR with the correct stack info
+        for (prepared_commit, current_stack) in zip(prepared_commits.iter(), updated_stack_info.iter()) {
+            if let Some(pr_number) = prepared_commit.pull_request_number {
+                let stack_section = build_stack_section(current_stack);
+                if !stack_section.is_empty() {
+                    // Get the current summary without stack info
+                    let base_summary = prepared_commit.message.get(&MessageSection::Summary)
+                        .map(|s| {
+                            // Remove any existing stack section (in case of re-running diff)
+                            if let Some(pos) = s.find("\n\n🔀") {
+                                s[..pos].to_string()
+                            } else if let Some(pos) = s.find("\n\n   🔀") {
+                                s[..pos].to_string()
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .unwrap_or_default();
+
+                    let updated_body = format!("{}{}", base_summary, stack_section);
+
+                    // Update the PR on GitHub
+                    let update_result = gh.update_pull_request(
+                        pr_number,
+                        crate::github::PullRequestUpdate {
+                            body: Some(build_github_body(&{
+                                let mut updated_message = prepared_commit.message.clone();
+                                updated_message.insert(MessageSection::Summary, updated_body);
+                                updated_message
+                            })),
+                            ..Default::default()
+                        }
+                    ).await;
+
+                    if let Err(e) = update_result {
+                        output("⚠️", &format!("Failed to update stack info for PR #{}: {}", pr_number, e))?;
+                    }
+                }
+            }
+        }
     }
 
     // This updates the commit message in the local Jujutsu repository (if it was
@@ -162,9 +271,22 @@ async fn diff_impl(
     local_commit: &mut crate::jj::PreparedCommit,
     master_base_oid: Oid,
     pull_request: Option<PullRequest>,
+    stack: &[StackPrInfo],
 ) -> Result<()> {
     // Parsed commit message of the local commit
     let message = &mut local_commit.message;
+
+    // Add stack information to the message if this is part of a stack
+    // Append directly to Summary instead of using a separate Stack section
+    if !stack.is_empty() {
+        let stack_section = build_stack_section(stack);
+        if !stack_section.is_empty() {
+            let summary = message.get(&MessageSection::Summary)
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            message.insert(MessageSection::Summary, format!("{}{}", summary, stack_section));
+        }
+    }
 
     // Check if the local commit is based directly on the master branch.
     let directly_based_on_master = local_commit.parent_oid == master_base_oid;
@@ -348,9 +470,9 @@ async fn diff_impl(
     // existing Pull Request is necessary
     if let Some(ref pull_request) = pull_request {
         // So there is an existing Pull Request...
-        if !needs_merging_master && pr_head_tree == new_head_tree && pr_base_tree == new_base_tree {
-            // ...and it does not need a rebase, and the trees of both Pull
-            // Request branch and base are all the right ones.
+        if !needs_merging_master && pr_head_oid == local_commit.oid && pr_head_tree == new_head_tree && pr_base_tree == new_base_tree {
+            // ...and it does not need a rebase, the commit OID hasn't changed,
+            // and the trees of both Pull Request branch and base are all the right ones.
             output("✅", "No update necessary")?;
 
             if opts.update_message {

@@ -20,6 +20,7 @@ pub enum MessageSection {
     Reviewers,
     ReviewedBy,
     PullRequest,
+    Stack,
 }
 
 pub fn message_section_label(section: &MessageSection) -> &'static str {
@@ -32,6 +33,7 @@ pub fn message_section_label(section: &MessageSection) -> &'static str {
         Reviewers => "Reviewers",
         ReviewedBy => "Reviewed By",
         PullRequest => "Pull Request",
+        Stack => "Stack",
     }
 }
 
@@ -46,6 +48,7 @@ pub fn message_section_by_label(label: &str) -> Option<MessageSection> {
         "reviewers" => Some(Reviewers),
         "reviewed by" => Some(ReviewedBy),
         "pull request" => Some(PullRequest),
+        "stack" => Some(Stack),
         _ => None,
     }
 }
@@ -200,6 +203,59 @@ pub fn validate_commit_message(
     }
 
     Ok(())
+}
+
+/// Information about a PR in the stack
+#[derive(Debug, Clone)]
+pub struct StackPrInfo {
+    pub title: String,
+    pub number: Option<u64>,
+    pub url: Option<String>,
+    pub state: Option<String>, // "open", "merged", "closed"
+    pub is_current: bool,
+}
+
+/// Build a formatted stack section for PR description
+/// Format similar to git-spice's stack visualization with indentation showing hierarchy
+pub fn build_stack_section(stack: &[StackPrInfo]) -> String {
+    if stack.len() <= 1 {
+        // No stack visualization needed for single PRs
+        return String::new();
+    }
+
+    let mut lines = vec!["".to_string(), "".to_string()]; // Empty lines before stack
+
+    for (idx, pr) in stack.iter().enumerate() {
+        // Add indentation based on position in stack (each level indented by 2 spaces)
+        let indent = "  ".repeat(idx);
+
+        let indicator = if pr.is_current {
+            "👉 "
+        } else {
+            "   "
+        };
+
+        let status_emoji = match pr.state.as_deref() {
+            Some("merged") => "✅",
+            Some("closed") => "❌",
+            Some("open") | None => "⏳",
+            _ => "⏳",
+        };
+
+        let pr_link = if let (Some(number), Some(url)) = (pr.number, &pr.url) {
+            format!("[#{}]({})", number, url)
+        } else {
+            "(not created yet)".to_string()
+        };
+
+        let line = format!("{}{}🔀 {} {} - {}", indent, indicator, status_emoji, pr_link, pr.title);
+        lines.push(line);
+    }
+
+    lines.push("".to_string());
+    lines.push("_Change managed by devdjam_".to_string());
+
+    lines.join("\n")
 }
 
 #[cfg(test)]
