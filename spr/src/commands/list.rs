@@ -7,69 +7,64 @@
 
 use crate::error::Error;
 use crate::error::Result;
-use graphql_client::{GraphQLQuery, Response};
-use reqwest;
+use serde::Deserialize;
+use serde_json;
 
-#[allow(clippy::upper_case_acronyms)]
-type URI = String;
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "src/gql/schema.docs.graphql",
-    query_path = "src/gql/open_reviews.graphql",
-    response_derives = "Debug"
-)]
-pub struct SearchQuery;
-
-pub async fn list(graphql_client: reqwest::Client, config: &crate::config::Config) -> Result<()> {
-    let variables = search_query::Variables {
-        query: format!(
-            "repo:{}/{} is:open is:pr author:@me archived:false",
-            config.owner, config.repo
-        ),
-    };
-    let request_body = SearchQuery::build_query(variables);
-    let res = graphql_client
-        .post("https://api.github.com/graphql")
-        .json(&request_body)
-        .send()
-        .await?;
-    let response_body: Response<search_query::ResponseData> = res.json().await?;
-
-    print_pr_info(response_body).ok_or_else(|| Error::new("unexpected error"))
+#[derive(Deserialize, Debug)]
+struct PrListItem {
+    number: u64,
+    title: String,
+    url: String,
+    #[serde(rename = "headRefName")]
+    head_ref_name: String,
 }
 
-fn print_pr_info(response_body: Response<search_query::ResponseData>) -> Option<()> {
+pub async fn list(_gh: &crate::github::GitHub, config: &crate::config::Config) -> Result<()> {
+    let repo = format!("{}/{}", config.owner, config.repo);
+
+    // Use gh pr list with JSON output
+    let output = tokio::process::Command::new("gh")
+        .args([
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--author",
+            "@me",
+            "--json",
+            "number,title,url,headRefName",
+            "--repo",
+            &repo,
+        ])
+        .env("GH_HOST", &config.github_host)
+        .output()
+        .await
+        .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}. Is gh installed?", e)))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::new(format!("gh pr list failed: {}", stderr)));
+    }
+
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| Error::new(format!("Failed to parse gh CLI output: {}", e)))?;
+
+    let prs: Vec<PrListItem> = serde_json::from_str(&stdout)
+        .map_err(|e| Error::new(format!("Failed to parse JSON: {}", e)))?;
+
+    print_pr_info(prs)
+}
+
+fn print_pr_info(prs: Vec<PrListItem>) -> Result<()> {
     let term = console::Term::stdout();
-    for pr in response_body.data?.search.nodes? {
-        let pr = match pr {
-            Some(crate::commands::list::search_query::SearchQuerySearchNodes::PullRequest(pr)) => {
-                pr
-            }
-            _ => continue,
-        };
-        let dummy: String;
-        let decision = match pr.review_decision {
-            Some(search_query::PullRequestReviewDecision::APPROVED) => {
-                console::style("Accepted").green()
-            }
-            Some(search_query::PullRequestReviewDecision::CHANGES_REQUESTED) => {
-                console::style("Changes Requested").red()
-            }
-            None | Some(search_query::PullRequestReviewDecision::REVIEW_REQUIRED) => {
-                console::style("Pending")
-            }
-            Some(search_query::PullRequestReviewDecision::Other(d)) => {
-                dummy = d;
-                console::style(dummy.as_str())
-            }
-        };
+    for pr in prs {
         term.write_line(&format!(
-            "{} {} {}",
-            decision,
+            "#{} {} {}",
+            pr.number,
             console::style(&pr.title).bold(),
             console::style(&pr.url).dim(),
         ))
-        .ok()?;
+        .map_err(|e| Error::new(format!("Failed to write output: {}", e)))?;
     }
-    Some(())
+    Ok(())
 }

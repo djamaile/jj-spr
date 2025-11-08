@@ -7,12 +7,23 @@
 
 use indoc::formatdoc;
 use lazy_regex::regex;
+use serde::Deserialize;
 
 use crate::{
-    config::{AuthTokenSource, get_auth_token_with_source},
+    config::{AuthTokenSource, get_auth_token_with_source, detect_github_host},
     error::{Error, Result, ResultExt},
     output::output,
 };
+
+#[derive(Deserialize, Debug)]
+struct GhUser {
+    login: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct GhRepository {
+    default_branch: Option<String>,
+}
 
 pub async fn init() -> Result<()> {
     output("👋", "Welcome to spr!")?;
@@ -85,10 +96,30 @@ pub async fn init() -> Result<()> {
         pat
     };
 
-    let octocrab = octocrab::OctocrabBuilder::new()
-        .personal_token(pat.clone())
-        .build()?;
-    let github_user = octocrab.current().user().await?;
+    // Detect GitHub host from remote URL
+    let github_host = repo
+        .find_remote("origin")
+        .ok()
+        .and_then(|remote| remote.url().map(|url| detect_github_host(url)))
+        .unwrap_or_else(|| "github.com".to_string());
+
+    // Get current user from GitHub using gh CLI
+    let user_output = tokio::process::Command::new("gh")
+        .args(["api", "user", "--hostname", &github_host])
+        .output()
+        .await
+        .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}. Is gh installed?", e)))?;
+
+    if !user_output.status.success() {
+        let stderr = String::from_utf8_lossy(&user_output.stderr);
+        return Err(Error::new(format!(
+            "Failed to get current user from GitHub. Run 'gh auth login --hostname {}' to authenticate.\nError: {}",
+            github_host, stderr
+        )));
+    }
+
+    let github_user: GhUser = serde_json::from_slice(&user_output.stdout)
+        .map_err(|e| Error::new(format!("Failed to parse user JSON: {}", e)))?;
 
     output("👋", &formatdoc!("Hello {}!", github_user.login))?;
 
@@ -152,11 +183,24 @@ pub async fn init() -> Result<()> {
         .interact_text()?;
     config.set_str("spr.githubRepository", &github_repo)?;
 
-    // Master branch name (just query GitHub)
+    // Master branch name (query GitHub using gh CLI)
 
-    let github_repo_info = octocrab
-        .get::<octocrab::models::Repository, _, _>(format!("repos/{}", &github_repo), None::<&()>)
-        .await?;
+    let repo_output = tokio::process::Command::new("gh")
+        .args(["api", &format!("repos/{}", &github_repo), "--hostname", &github_host])
+        .output()
+        .await
+        .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}", e)))?;
+
+    if !repo_output.status.success() {
+        let stderr = String::from_utf8_lossy(&repo_output.stderr);
+        return Err(Error::new(format!(
+            "Failed to get repository info from GitHub.\nError: {}",
+            stderr
+        )));
+    }
+
+    let github_repo_info: GhRepository = serde_json::from_slice(&repo_output.stdout)
+        .map_err(|e| Error::new(format!("Failed to parse repository JSON: {}", e)))?;
 
     config.set_str(
         "spr.githubMasterBranch",

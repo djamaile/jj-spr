@@ -16,6 +16,12 @@ use crate::{
     utils::run_command,
 };
 
+// Helper struct for gh CLI merge result
+#[derive(Debug)]
+struct GhMergeResult {
+    sha: Option<String>,
+}
+
 #[derive(Debug, clap::Parser)]
 pub struct LandOptions {
     /// Merge a Pull Request that was created or updated with spr diff
@@ -52,7 +58,7 @@ pub async fn land(
     };
 
     // Load Pull Request information
-    let pull_request = gh.clone().get_pull_request(pull_request_number).await?;
+    let pull_request = gh.get_pull_request(pull_request_number).await?;
 
     if pull_request.state != PullRequestState::Open {
         return Err(Error::new(formatdoc!(
@@ -199,26 +205,74 @@ pub async fn land(
             // used a base branch with this Pull Request or not. We have made sure the
             // target of the Pull Request is set to the master branch. So let GitHub do
             // the merge now!
-            octocrab::instance()
-                .pulls(&config.owner, &config.repo)
-                .merge(pull_request_number)
-                .method(octocrab::params::pulls::MergeMethod::Squash)
-                .title(pull_request.title)
-                .message(build_github_body_for_merging(&pull_request.sections))
-                .sha(format!("{}", pr_head_oid))
-                .send()
+
+            let repo = format!("{}/{}", config.owner, config.repo);
+            let title_arg = pull_request.title.clone();
+            let body_arg = build_github_body_for_merging(&pull_request.sections);
+            let pr_number_str = pull_request_number.to_string();
+
+            // Merge the PR using gh CLI
+            let merge_output = tokio::process::Command::new("gh")
+                .args([
+                    "pr",
+                    "merge",
+                    &pr_number_str,
+                    "--squash",
+                    "--subject",
+                    &title_arg,
+                    "--body",
+                    &body_arg,
+                    "--repo",
+                    &repo,
+                ])
+                .env("GH_HOST", &config.github_host)
+                .output()
                 .await
-                .convert()
-                .and_then(|merge| {
-                    if merge.merged {
-                        Ok(merge)
-                    } else {
-                        Err(Error::new(formatdoc!(
-                            "GitHub Pull Request merge failed: {}",
-                            merge.message.unwrap_or_default()
-                        )))
+                .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}", e)))?;
+
+            if !merge_output.status.success() {
+                let stderr = String::from_utf8_lossy(&merge_output.stderr);
+                Err(Error::new(format!("GitHub Pull Request merge failed: {}", stderr)))
+            } else {
+                // Query the PR to get merge commit SHA
+                let pr_output = tokio::process::Command::new("gh")
+                    .args([
+                        "pr",
+                        "view",
+                        &pr_number_str,
+                        "--repo",
+                        &repo,
+                        "--json",
+                        "mergeCommit",
+                    ])
+                    .env("GH_HOST", &config.github_host)
+                    .output()
+                    .await
+                    .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}", e)))?;
+
+                if pr_output.status.success() {
+                    let json_str = String::from_utf8_lossy(&pr_output.stdout);
+
+                    #[derive(serde::Deserialize)]
+                    struct MergeCommitResponse {
+                        #[serde(rename = "mergeCommit")]
+                        merge_commit: Option<MergeCommitInfo>,
                     }
-                })
+                    #[derive(serde::Deserialize)]
+                    struct MergeCommitInfo {
+                        oid: String,
+                    }
+
+                    let response: MergeCommitResponse = serde_json::from_str(&json_str)
+                        .map_err(|e| Error::new(format!("Failed to parse merge commit JSON: {}", e)))?;
+
+                    Ok(GhMergeResult {
+                        sha: response.merge_commit.map(|c| c.oid),
+                    })
+                } else {
+                    Ok(GhMergeResult { sha: None })
+                }
+            }
         }
         Err(err) => Err(err),
     };

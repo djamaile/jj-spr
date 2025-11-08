@@ -16,7 +16,6 @@ use jj_spr::{
     error::{Error, Result, ResultExt},
     output::output,
 };
-use reqwest::{self, header};
 
 #[derive(Parser, Debug)]
 #[clap(
@@ -80,6 +79,27 @@ pub enum OptionsError {
     InvalidRepository(String),
 }
 
+/// Auto-detect the default branch from GitHub
+async fn detect_default_branch(owner: &str, repo: &str, github_host: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct RepoInfo {
+        default_branch: Option<String>,
+    }
+
+    let output = tokio::process::Command::new("gh")
+        .args(["api", &format!("repos/{}/{}", owner, repo), "--hostname", github_host])
+        .output()
+        .await
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let repo_info: RepoInfo = serde_json::from_slice(&output.stdout).ok()?;
+    repo_info.default_branch
+}
+
 pub async fn spr() -> Result<()> {
     let cli = Cli::parse();
 
@@ -138,12 +158,24 @@ pub async fn spr() -> Result<()> {
 
     let github_remote_name = get_config_value("spr.githubRemoteName", &git_config)
         .unwrap_or_else(|| "origin".to_string());
-    let github_master_branch = get_config_value("spr.githubMasterBranch", &git_config)
-        .unwrap_or_else(|| "main".to_string());
+
     let branch_prefix = get_config_value("spr.branchPrefix", &git_config)
         .ok_or_else(|| Error::new("spr.branchPrefix must be configured".to_string()))?;
     let require_approval = get_config_bool("spr.requireApproval", &git_config).unwrap_or(false);
     let require_test_plan = get_config_bool("spr.requireTestPlan", &git_config).unwrap_or(true);
+
+    // Detect GitHub host from remote URL
+    let github_host = repo
+        .find_remote(&github_remote_name)
+        .ok()
+        .and_then(|remote| remote.url().map(|url| jj_spr::config::detect_github_host(url)))
+        .unwrap_or_else(|| "github.com".to_string());
+
+    // Auto-detect default branch from GitHub, fall back to config, then "main"
+    let github_master_branch = detect_default_branch(&github_owner, &github_repo, &github_host)
+        .await
+        .or_else(|| get_config_value("spr.githubMasterBranch", &git_config))
+        .unwrap_or_else(|| "main".to_string());
 
     let config = jj_spr::config::Config::new(
         github_owner,
@@ -153,6 +185,7 @@ pub async fn spr() -> Result<()> {
         branch_prefix,
         require_approval,
         require_test_plan,
+        github_host,
     );
 
     let jj = jj_spr::jj::Jujutsu::new(repo)
@@ -162,36 +195,24 @@ pub async fn spr() -> Result<()> {
         return commands::format::format(opts, &jj, &config).await;
     }
 
-    let github_auth_token = match cli.github_auth_token {
+    // Validate that gh CLI is available and authenticated
+    // We still check for auth token for validation purposes
+    let _github_auth_token = match cli.github_auth_token {
         Some(v) => v,
         None => get_auth_token(&git_config)
-            .ok_or_else(|| Error::new("GitHub auth token must be configured".to_string()))?,
+            .ok_or_else(|| Error::new(format!(
+                "GitHub authentication required. Run 'gh auth login --hostname {}' to authenticate.",
+                config.github_host
+            )))?,
     };
 
-    octocrab::initialise(octocrab::Octocrab::builder().personal_token(github_auth_token.clone()))?;
-
-    let mut headers = header::HeaderMap::new();
-    headers.insert(header::ACCEPT, "application/json".parse()?);
-    headers.insert(
-        header::USER_AGENT,
-        format!("spr/{}", env!("CARGO_PKG_VERSION")).try_into()?,
-    );
-    headers.insert(
-        header::AUTHORIZATION,
-        format!("Bearer {}", github_auth_token).parse()?,
-    );
-
-    let graphql_client = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()?;
-
-    let mut gh = jj_spr::github::GitHub::new(config.clone(), graphql_client.clone());
+    let mut gh = jj_spr::github::GitHub::new(config.clone());
 
     match cli.command {
         Commands::Diff(opts) => commands::diff::diff(opts, &jj, &mut gh, &config).await?,
         Commands::Land(opts) => commands::land::land(opts, &jj, &mut gh, &config).await?,
         Commands::Amend(opts) => commands::amend::amend(opts, &jj, &mut gh, &config).await?,
-        Commands::List => commands::list::list(graphql_client, &config).await?,
+        Commands::List => commands::list::list(&gh, &config).await?,
         Commands::Patch(opts) => commands::patch::patch(opts, &jj, &mut gh, &config).await?,
         Commands::Close(opts) => commands::close::close(opts, &jj, &mut gh, &config).await?,
         // The following commands are executed above and return from this

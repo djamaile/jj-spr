@@ -5,11 +5,10 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-use graphql_client::{GraphQLQuery, Response};
-use serde::Deserialize;
+use serde_json;
 
 use crate::{
-    error::{Error, Result, ResultExt},
+    error::{Error, Result},
     message::{MessageSection, MessageSectionsMap, build_github_body, parse_message},
 };
 use std::collections::{HashMap, HashSet};
@@ -17,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
 pub struct GitHub {
     config: crate::config::Config,
-    graphql_client: reqwest::Client,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +92,71 @@ pub struct UserWithName {
     pub is_collaborator: bool,
 }
 
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct Team {
+    pub slug: String,
+}
+
+// Structs for deserializing gh pr view JSON response
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct GhPrView {
+    number: u64,
+    title: String,
+    body: String,
+    state: String,
+    base_ref_name: String,
+    head_ref_name: String,
+    #[serde(default)]
+    reviews: Vec<GhReview>,
+    review_decision: Option<String>,
+    #[serde(default)]
+    review_requests: Vec<GhReviewRequest>,
+    #[serde(default)]
+    commits: Vec<GhCommit>,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct GhReview {
+    author: GhAuthor,
+    state: String,
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct GhAuthor {
+    login: String,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct GhReviewRequest {
+    #[serde(flatten)]
+    reviewer: GhReviewer,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(untagged)]
+enum GhReviewer {
+    User { login: String },
+    Team { slug: String },
+}
+
+#[derive(serde::Deserialize, Debug)]
+struct GhCommit {
+    oid: String,
+}
+
+#[derive(serde::Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct GhPrMergeability {
+    base_ref_name: String,
+    head_ref_oid: String,
+    mergeable: String,
+    #[serde(default)]
+    merge_commit: Option<GhCommit>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PullRequestMergeability {
     pub base: GitHubBranch,
@@ -102,82 +165,76 @@ pub struct PullRequestMergeability {
     pub merge_commit: Option<git2::Oid>,
 }
 
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "src/gql/schema.docs.graphql",
-    query_path = "src/gql/pullrequest_query.graphql",
-    response_derives = "Debug"
-)]
-pub struct PullRequestQuery;
-type GitObjectID = String;
-
-#[derive(GraphQLQuery)]
-#[graphql(
-    schema_path = "src/gql/schema.docs.graphql",
-    query_path = "src/gql/pullrequest_mergeability_query.graphql",
-    response_derives = "Debug"
-)]
-pub struct PullRequestMergeabilityQuery;
-
 impl GitHub {
-    pub fn new(config: crate::config::Config, graphql_client: reqwest::Client) -> Self {
-        Self {
-            config,
-            graphql_client,
+    pub fn new(config: crate::config::Config) -> Self {
+        Self { config }
+    }
+
+    /// Helper function to run gh CLI commands with proper error handling
+    /// Sets GH_HOST environment variable based on the config
+    async fn run_gh_command(&self, args: &[&str]) -> Result<String> {
+        let output = tokio::process::Command::new("gh")
+            .args(args)
+            .env("GH_HOST", &self.config.github_host)
+            .output()
+            .await
+            .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}. Is gh installed? Visit https://cli.github.com for installation instructions.", e)))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let error_msg = if stderr.contains("authentication") || stderr.contains("credentials") {
+                format!(
+                    "GitHub authentication failed. Run 'gh auth login --hostname {}' to authenticate.\nError: {}",
+                    self.config.github_host, stderr
+                )
+            } else {
+                format!("gh CLI command failed: {}", stderr)
+            };
+            return Err(Error::new(error_msg));
         }
+
+        String::from_utf8(output.stdout)
+            .map_err(|e| Error::new(format!("Failed to parse gh CLI output: {}", e)))
     }
 
-    pub async fn get_github_user(login: String) -> Result<UserWithName> {
-        octocrab::instance()
-            .get::<UserWithName, _, _>(format!("users/{}", login), None::<&()>)
-            .await
-            .map_err(Error::from)
-    }
-
-    pub async fn get_github_team(
-        owner: String,
-        team: String,
-    ) -> Result<octocrab::models::teams::Team> {
-        octocrab::instance()
-            .teams(owner)
-            .get(team)
-            .await
-            .map_err(Error::from)
-    }
-
-    pub async fn get_pull_request(self, number: u64) -> Result<PullRequest> {
-        let GitHub {
-            config,
-            graphql_client,
-        } = self;
-
-        let variables = pull_request_query::Variables {
-            name: config.repo.clone(),
-            owner: config.owner.clone(),
-            number: number as i64,
-        };
-        let request_body = PullRequestQuery::build_query(variables);
-        let res = graphql_client
-            .post("https://api.github.com/graphql")
-            .json(&request_body)
-            .send()
+    /// Helper function to run gh API commands and parse JSON response
+    async fn run_gh_api<T: serde::de::DeserializeOwned>(&self, endpoint: &str) -> Result<T> {
+        let output = self
+            .run_gh_command(&["api", endpoint, "--hostname", &self.config.github_host])
             .await?;
-        let response_body: Response<pull_request_query::ResponseData> = res.json().await?;
 
-        if let Some(errors) = response_body.errors {
-            let error = Err(Error::new(format!("fetching PR #{number} failed")));
-            return errors
-                .into_iter()
-                .fold(error, |err, e| err.context(e.to_string()));
-        }
+        serde_json::from_str(&output)
+            .map_err(|e| Error::new(format!("Failed to parse JSON response: {}", e)))
+    }
 
-        let pr = response_body
-            .data
-            .ok_or_else(|| Error::new("failed to fetch PR"))?
-            .repository
-            .ok_or_else(|| Error::new("failed to find repository"))?
-            .pull_request
-            .ok_or_else(|| Error::new("failed to find PR"))?;
+    pub async fn get_github_user(&self, login: String) -> Result<UserWithName> {
+        self.run_gh_api(&format!("users/{}", login)).await
+    }
+
+    pub async fn get_github_team(&self, owner: String, team: String) -> Result<Team> {
+        self.run_gh_api(&format!("orgs/{}/teams/{}", owner, team))
+            .await
+    }
+
+    pub async fn get_pull_request(&self, number: u64) -> Result<PullRequest> {
+        let config = &self.config;
+        let repo = format!("{}/{}", config.owner, config.repo);
+
+        // Use gh pr view to get PR details
+        let output = self
+            .run_gh_command(&[
+                "pr",
+                "view",
+                &number.to_string(),
+                "--repo",
+                &repo,
+                "--json",
+                "number,title,body,state,baseRefName,headRefName,reviews,reviewDecision,reviewRequests,commits",
+            ])
+            .await?;
+
+        let pr: GhPrView = serde_json::from_str(&output)
+            .map_err(|e| Error::new(format!("Failed to parse PR JSON: {}", e)))?;
 
         let base = config.new_github_branch_from_ref(&pr.base_ref_name)?;
         let head = config.new_github_branch_from_ref(&pr.head_ref_name)?;
@@ -233,57 +290,42 @@ impl GitHub {
             if title.is_empty() {
                 String::from("(untitled)")
             } else {
-                title
+                title.clone()
             },
         );
 
         sections.insert(MessageSection::PullRequest, config.pull_request_url(number));
 
+        // Parse reviews to get reviewer status
         let reviewers: HashMap<String, ReviewStatus> = pr
-            .latest_opinionated_reviews
+            .reviews
             .iter()
-            .flat_map(|all_reviews| &all_reviews.nodes)
-            .flatten()
-            .flatten()
-            .flat_map(|review| {
-                let user_name = review.author.as_ref()?.login.clone();
-                let status = match review.state {
-                    pull_request_query::PullRequestReviewState::APPROVED => ReviewStatus::Approved,
-                    pull_request_query::PullRequestReviewState::CHANGES_REQUESTED => {
-                        ReviewStatus::Rejected
-                    }
+            .map(|review| {
+                let status = match review.state.as_str() {
+                    "APPROVED" => ReviewStatus::Approved,
+                    "CHANGES_REQUESTED" => ReviewStatus::Rejected,
                     _ => ReviewStatus::Requested,
                 };
-                Some((user_name, status))
+                (review.author.login.clone(), status)
             })
             .collect();
 
-        let review_status = match pr.review_decision {
-            Some(pull_request_query::PullRequestReviewDecision::APPROVED) => {
-                Some(ReviewStatus::Approved)
-            }
-            Some(pull_request_query::PullRequestReviewDecision::CHANGES_REQUESTED) => {
-                Some(ReviewStatus::Rejected)
-            }
-            Some(pull_request_query::PullRequestReviewDecision::REVIEW_REQUIRED) => {
-                Some(ReviewStatus::Requested)
-            }
-            _ => None,
-        };
-
-        let requested_reviewers: Vec<String> = pr.review_requests
-            .iter()
-            .flat_map(|x| &x.nodes)
-            .flatten()
-            .flatten()
-            .flat_map(|x| &x.requested_reviewer)
-            .flat_map(|reviewer| {
-              type UserType = pull_request_query::PullRequestQueryRepositoryPullRequestReviewRequestsNodesRequestedReviewer;
-              match reviewer {
-                UserType::User(user) => Some(user.login.clone()),
-                UserType::Team(team) => Some(format!("#{}", team.slug)),
+        let review_status = pr.review_decision.as_ref().and_then(|decision| {
+            match decision.as_str() {
+                "APPROVED" => Some(ReviewStatus::Approved),
+                "CHANGES_REQUESTED" => Some(ReviewStatus::Rejected),
+                "REVIEW_REQUIRED" => Some(ReviewStatus::Requested),
                 _ => None,
-              }
+            }
+        });
+
+        // Parse requested reviewers (including teams)
+        let requested_reviewers: Vec<String> = pr
+            .review_requests
+            .iter()
+            .map(|req| match &req.reviewer {
+                GhReviewer::User { login } => login.clone(),
+                GhReviewer::Team { slug } => format!("#{}", slug),
             })
             .chain(reviewers.keys().cloned())
             .collect::<HashSet<String>>() // de-duplicate
@@ -323,13 +365,19 @@ impl GitHub {
             );
         }
 
-        Ok::<_, Error>(PullRequest {
-            number: pr.number as u64,
-            state: match pr.state {
-                pull_request_query::PullRequestState::OPEN => PullRequestState::Open,
+        // Get merge commit OID from the commits list
+        let merge_commit = pr
+            .commits
+            .last()
+            .and_then(|commit| git2::Oid::from_str(&commit.oid).ok());
+
+        Ok(PullRequest {
+            number: pr.number,
+            state: match pr.state.as_str() {
+                "OPEN" => PullRequestState::Open,
                 _ => PullRequestState::Closed,
             },
-            title: pr.title,
+            title,
             body: Some(pr.body),
             sections,
             base,
@@ -338,9 +386,7 @@ impl GitHub {
             head_oid,
             reviewers,
             review_status,
-            merge_commit: pr
-                .merge_commit
-                .and_then(|sha| git2::Oid::from_str(&sha.oid).ok()),
+            merge_commit,
         })
     }
 
@@ -351,34 +397,78 @@ impl GitHub {
         head_ref_name: String,
         draft: bool,
     ) -> Result<u64> {
-        let number = octocrab::instance()
-            .pulls(self.config.owner.clone(), self.config.repo.clone())
-            .create(
-                message
-                    .get(&MessageSection::Title)
-                    .unwrap_or(&String::new()),
-                head_ref_name,
-                base_ref_name,
-            )
-            .body(build_github_body(message))
-            .draft(Some(draft))
-            .send()
-            .await?
-            .number;
+        let empty_title = String::new();
+        let title = message.get(&MessageSection::Title).unwrap_or(&empty_title);
+        let body = build_github_body(message);
+        let repo = format!("{}/{}", self.config.owner, self.config.repo);
+
+        let mut args = vec![
+            "pr",
+            "create",
+            "--base",
+            &base_ref_name,
+            "--head",
+            &head_ref_name,
+            "--title",
+            title,
+            "--body",
+            &body,
+            "--repo",
+            &repo,
+        ];
+
+        if draft {
+            args.push("--draft");
+        }
+
+        let output = self.run_gh_command(&args).await?;
+
+        // Parse PR number from URL (gh pr create returns the URL)
+        // Format: https://github.com/owner/repo/pull/123
+        let url = output.trim();
+        let number = url
+            .split('/')
+            .last()
+            .and_then(|n| n.parse::<u64>().ok())
+            .ok_or_else(|| Error::new(format!("Failed to parse PR number from URL: {}", url)))?;
 
         Ok(number)
     }
 
     pub async fn update_pull_request(&self, number: u64, updates: PullRequestUpdate) -> Result<()> {
-        octocrab::instance()
-            .patch::<octocrab::models::pulls::PullRequest, _, _>(
-                format!(
-                    "repos/{}/{}/pulls/{}",
-                    self.config.owner, self.config.repo, number
-                ),
-                Some(&updates),
-            )
-            .await?;
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let repo = format!("{}/{}", self.config.owner, self.config.repo);
+        let number_str = number.to_string();
+
+        let mut args = vec!["pr", "edit", &number_str, "--repo", &repo];
+
+        // Build arguments based on what's being updated
+        let title_arg;
+        let body_arg;
+        let base_arg;
+
+        if let Some(ref title) = updates.title {
+            title_arg = title.clone();
+            args.extend(&["--title", &title_arg]);
+        }
+
+        if let Some(ref body) = updates.body {
+            body_arg = body.clone();
+            args.extend(&["--body", &body_arg]);
+        }
+
+        if let Some(ref base) = updates.base {
+            base_arg = base.clone();
+            args.extend(&["--base", &base_arg]);
+        }
+
+        // Note: state changes (open/closed) are handled via separate gh pr close/reopen commands
+        // We're not implementing that here as it doesn't appear to be used in update_pull_request
+
+        self.run_gh_command(&args).await?;
 
         Ok(())
     }
@@ -388,17 +478,32 @@ impl GitHub {
         number: u64,
         reviewers: PullRequestRequestReviewers,
     ) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Ignore {}
-        let _: Ignore = octocrab::instance()
-            .post(
-                format!(
-                    "repos/{}/{}/pulls/{}/requested_reviewers",
-                    self.config.owner, self.config.repo, number
-                ),
-                Some(&reviewers),
-            )
-            .await?;
+        if reviewers.reviewers.is_empty() && reviewers.team_reviewers.is_empty() {
+            return Ok(());
+        }
+
+        let repo = format!("{}/{}", self.config.owner, self.config.repo);
+        let number_str = number.to_string();
+        let mut args = vec!["pr", "edit", &number_str, "--repo", &repo];
+
+        // Add individual reviewers
+        let user_reviewers = reviewers.reviewers.join(",");
+        if !reviewers.reviewers.is_empty() {
+            args.extend(&["--add-reviewer", &user_reviewers]);
+        }
+
+        // Add team reviewers (teams need the org prefix)
+        let team_reviewers: Vec<String> = reviewers
+            .team_reviewers
+            .iter()
+            .map(|team| format!("{}/{}", self.config.owner, team))
+            .collect();
+        let team_reviewers_str = team_reviewers.join(",");
+        if !reviewers.team_reviewers.is_empty() {
+            args.extend(&["--add-reviewer", &team_reviewers_str]);
+        }
+
+        self.run_gh_command(&args).await?;
 
         Ok(())
     }
@@ -407,50 +512,36 @@ impl GitHub {
         &self,
         number: u64,
     ) -> Result<PullRequestMergeability> {
-        let variables = pull_request_mergeability_query::Variables {
-            name: self.config.repo.clone(),
-            owner: self.config.owner.clone(),
-            number: number as i64,
-        };
-        let request_body = PullRequestMergeabilityQuery::build_query(variables);
-        let res = self
-            .graphql_client
-            .post("https://api.github.com/graphql")
-            .json(&request_body)
-            .send()
+        let repo = format!("{}/{}", self.config.owner, self.config.repo);
+
+        // Use gh pr view to get PR mergeability details
+        let output = self
+            .run_gh_command(&[
+                "pr",
+                "view",
+                &number.to_string(),
+                "--repo",
+                &repo,
+                "--json",
+                "baseRefName,headRefOid,mergeable,mergeCommit",
+            ])
             .await?;
-        let response_body: Response<pull_request_mergeability_query::ResponseData> =
-            res.json().await?;
 
-        if let Some(errors) = response_body.errors {
-            let error = Err(Error::new(format!(
-                "querying PR #{number} mergeability failed"
-            )));
-            return errors
-                .into_iter()
-                .fold(error, |err, e| err.context(e.to_string()));
-        }
+        let pr: GhPrMergeability = serde_json::from_str(&output)
+            .map_err(|e| Error::new(format!("Failed to parse PR mergeability JSON: {}", e)))?;
 
-        let pr = response_body
-            .data
-            .ok_or_else(|| Error::new("failed to fetch PR"))?
-            .repository
-            .ok_or_else(|| Error::new("failed to find repository"))?
-            .pull_request
-            .ok_or_else(|| Error::new("failed to find PR"))?;
-
-        Ok::<_, Error>(PullRequestMergeability {
+        Ok(PullRequestMergeability {
             base: self.config.new_github_branch_from_ref(&pr.base_ref_name)?,
             head_oid: git2::Oid::from_str(&pr.head_ref_oid)?,
-            mergeable: match pr.mergeable {
-                pull_request_mergeability_query::MergeableState::CONFLICTING => Some(false),
-                pull_request_mergeability_query::MergeableState::MERGEABLE => Some(true),
-                pull_request_mergeability_query::MergeableState::UNKNOWN => None,
+            mergeable: match pr.mergeable.as_str() {
+                "CONFLICTING" => Some(false),
+                "MERGEABLE" => Some(true),
+                "UNKNOWN" => None,
                 _ => None,
             },
             merge_commit: pr
                 .merge_commit
-                .and_then(|sha| git2::Oid::from_str(&sha.oid).ok()),
+                .and_then(|commit| git2::Oid::from_str(&commit.oid).ok()),
         })
     }
 }

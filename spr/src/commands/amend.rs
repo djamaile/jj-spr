@@ -60,7 +60,10 @@ pub async fn amend(
         .map(|commit: &PreparedCommit| {
             commit
                 .pull_request_number
-                .map(|number| tokio::spawn(gh.clone().get_pull_request(number)))
+                .map(|number| {
+                    let gh_clone = gh.clone();
+                    tokio::spawn(async move { gh_clone.get_pull_request(number).await })
+                })
         })
         .collect();
 

@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use crate::{error::Result, github::GitHubBranch, utils::slugify};
+use regex;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -18,6 +19,7 @@ pub struct Config {
     pub branch_prefix: String,
     pub require_approval: bool,
     pub require_test_plan: bool,
+    pub github_host: String,
 }
 
 impl Config {
@@ -29,6 +31,7 @@ impl Config {
         branch_prefix: String,
         require_approval: bool,
         require_test_plan: bool,
+        github_host: String,
     ) -> Self {
         let master_ref =
             GitHubBranch::new_from_branch_name(&master_branch, &remote_name, &master_branch);
@@ -40,12 +43,14 @@ impl Config {
             branch_prefix,
             require_approval,
             require_test_plan,
+            github_host,
         }
     }
 
     pub fn pull_request_url(&self, number: u64) -> String {
         format!(
-            "https://github.com/{owner}/{repo}/pull/{number}",
+            "https://{host}/{owner}/{repo}/pull/{number}",
+            host = &self.github_host,
             owner = &self.owner,
             repo = &self.repo
         )
@@ -62,9 +67,11 @@ impl Config {
             return Some(caps.get(1).unwrap().as_str().parse().unwrap());
         }
 
-        let regex = lazy_regex::regex!(
-            r#"^\s*https?://github.com/([\w\-\.]+)/([\w\-\.]+)/pull/(\d+)([/?#].*)?\s*$"#
-        );
+        // Match PR URL with any GitHub host (github.com or GHE instances)
+        // Escape special regex characters in the host
+        let escaped_host = regex::escape(&self.github_host);
+        let pattern = format!(r#"^\s*https?://{escaped_host}/([\w\-\.]+)/([\w\-\.]+)/pull/(\d+)([/?#].*)?\s*$"#);
+        let regex = regex::Regex::new(&pattern).ok()?;
         let m = regex.captures(text);
         if let Some(caps) = m
             && self.owner == caps.get(1).unwrap().as_str()
@@ -200,6 +207,28 @@ pub fn get_config_bool(key: &str, git_config: &git2::Config) -> Option<bool> {
     git_config.get_bool(key).ok()
 }
 
+/// Detects the GitHub host from a git remote URL
+/// Supports both SSH (git@host:owner/repo) and HTTPS (https://host/owner/repo) formats
+/// Defaults to "github.com" if detection fails
+pub fn detect_github_host(remote_url: &str) -> String {
+    // Try to parse SSH format: git@host:owner/repo.git
+    if let Some(caps) = lazy_regex::regex!(r"^git@([^:]+):").captures(remote_url) {
+        if let Some(host) = caps.get(1) {
+            return host.as_str().to_string();
+        }
+    }
+
+    // Try to parse HTTPS format: https://host/owner/repo.git
+    if let Some(caps) = lazy_regex::regex!(r"^https?://([^/]+)/").captures(remote_url) {
+        if let Some(host) = caps.get(1) {
+            return host.as_str().to_string();
+        }
+    }
+
+    // Default to github.com for backward compatibility
+    "github.com".to_string()
+}
+
 #[cfg(test)]
 mod tests {
     // Note this useful idiom: importing names from outer (for mod tests) scope.
@@ -214,6 +243,7 @@ mod tests {
             "spr/foo/".into(),
             false,
             true,
+            "github.com".into(),
         )
     }
 
@@ -273,6 +303,74 @@ mod tests {
         assert_eq!(
             gh.parse_pull_request_field("https://github.com/acme/codez/pull/123#abc"),
             Some(123)
+        );
+    }
+
+    #[test]
+    fn test_detect_github_host_ssh() {
+        assert_eq!(detect_github_host("git@github.com:owner/repo.git"), "github.com");
+        assert_eq!(detect_github_host("git@spotify.ghe.com:owner/repo.git"), "spotify.ghe.com");
+        assert_eq!(detect_github_host("git@ghe.example.com:owner/repo.git"), "ghe.example.com");
+    }
+
+    #[test]
+    fn test_detect_github_host_https() {
+        assert_eq!(detect_github_host("https://github.com/owner/repo.git"), "github.com");
+        assert_eq!(detect_github_host("https://spotify.ghe.com/owner/repo.git"), "spotify.ghe.com");
+        assert_eq!(detect_github_host("https://ghe.example.com/owner/repo.git"), "ghe.example.com");
+        assert_eq!(detect_github_host("http://github.com/owner/repo.git"), "github.com");
+    }
+
+    #[test]
+    fn test_detect_github_host_default() {
+        assert_eq!(detect_github_host("invalid-url"), "github.com");
+        assert_eq!(detect_github_host(""), "github.com");
+    }
+
+    #[test]
+    fn test_pull_request_url_with_ghe() {
+        let gh = crate::config::Config::new(
+            "acme".into(),
+            "codez".into(),
+            "origin".into(),
+            "master".into(),
+            "spr/foo/".into(),
+            false,
+            true,
+            "spotify.ghe.com".into(),
+        );
+
+        assert_eq!(
+            &gh.pull_request_url(123),
+            "https://spotify.ghe.com/acme/codez/pull/123"
+        );
+    }
+
+    #[test]
+    fn test_parse_pull_request_field_ghe_url() {
+        let gh = crate::config::Config::new(
+            "acme".into(),
+            "codez".into(),
+            "origin".into(),
+            "master".into(),
+            "spr/foo/".into(),
+            false,
+            true,
+            "spotify.ghe.com".into(),
+        );
+
+        assert_eq!(
+            gh.parse_pull_request_field("https://spotify.ghe.com/acme/codez/pull/123"),
+            Some(123)
+        );
+        assert_eq!(
+            gh.parse_pull_request_field("https://spotify.ghe.com/acme/codez/pull/456#abc"),
+            Some(456)
+        );
+        // Should not match github.com when configured for GHE
+        assert_eq!(
+            gh.parse_pull_request_field("https://github.com/acme/codez/pull/123"),
+            None
         );
     }
 }
