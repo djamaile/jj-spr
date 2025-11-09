@@ -71,6 +71,21 @@ enum Commands {
 
     /// Close a Pull request
     Close(commands::close::CloseOptions),
+
+    /// Navigate to the parent commit in the stack
+    Up,
+
+    /// Navigate to a child commit in the stack
+    Down,
+
+    /// Navigate to the top of the stack (furthest from trunk)
+    Top,
+
+    /// Navigate to the bottom of the stack (closest to trunk)
+    Bottom,
+
+    /// Sync the stack with trunk after commits have landed
+    Sync(commands::sync::SyncOptions),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -215,6 +230,11 @@ pub async fn spr() -> Result<()> {
         Commands::List => commands::list::list(&gh, &config).await?,
         Commands::Patch(opts) => commands::patch::patch(opts, &jj, &mut gh, &config).await?,
         Commands::Close(opts) => commands::close::close(opts, &jj, &mut gh, &config).await?,
+        Commands::Up => commands::navigate::up(&jj, &config).await?,
+        Commands::Down => commands::navigate::down(&jj, &config).await?,
+        Commands::Top => commands::navigate::top(&jj, &config).await?,
+        Commands::Bottom => commands::navigate::bottom(&jj, &config).await?,
+        Commands::Sync(opts) => commands::sync::sync(opts, &jj, &mut gh, &config).await?,
         // The following commands are executed above and return from this
         // function before it reaches this match.
         Commands::Init | Commands::Format(_) => (),

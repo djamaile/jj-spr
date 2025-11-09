@@ -1,0 +1,39 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo check:*)",
+      "Bash(cargo:*)",
+      "Bash(gh auth status:*)",
+      "Bash(jj config:*)",
+      "Bash(env GH_HOST=ghe.spotify.net gh pr view 30 --comments)",
+      "Bash(env GH_HOST=ghe.spotify.net gh api repos/djamailer/notes/issues/30/comments)",
+      "Bash(jj log:*)",
+      "Bash(jj status:*)",
+      "Bash(jj commit:*)",
+      "Bash(jj abandon:*)",
+      "Bash(jj edit:*)",
+      "Bash(jj spr diff:*)",
+      "Bash(jj diff:*)",
+      "Bash(jj squash:*)",
+      "Bash(git add:*)",
+      "Bash(jj describe:*)",
+      "Bash(jj new:*)",
+      "Bash(stack-test-1.md)",
+      "Bash(stack-test-2.md)",
+      "Bash(change-1.md)",
+      "Bash(change-2.md)",
+      "Bash(file1.md)",
+      "Bash(file2.md)",
+      "Bash(tee:*)",
+      "Bash(cat:*)",
+      "Bash(jj workspace update-stale:*)",
+      "Bash(env GH_HOST=ghe.spotify.net gh api repos/djamailer/notes/issues/33/comments)",
+      "Bash(env GH_HOST=ghe.spotify.net gh api repos/djamailer/notes/issues/36/comments)",
+      "Bash(env GH_HOST=ghe.spotify.net gh api:*)",
+      "Bash(jj spr:*)",
+      "Bash(env GH_HOST=ghe.spotify.net gh pr list --repo djamailer/notes)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}

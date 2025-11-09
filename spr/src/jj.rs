@@ -315,7 +315,7 @@ impl Jujutsu {
         Ok(output.trim().to_string())
     }
 
-    fn run_captured_with_args<I, S>(&self, args: I) -> Result<String>
+    pub fn run_captured_with_args<I, S>(&self, args: I) -> Result<String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,

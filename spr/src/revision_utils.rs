@@ -39,9 +39,13 @@ pub fn parse_revision_and_range(
             )))
         }
     } else if all_mode {
-        // Explicit --all mode
+        // Explicit --all mode: find the top of the stack
+        // The stack includes all mutable commits that are either ancestors or descendants of @
+        // We want to update from trunk to the topmost commit in this stack
+        // We exclude @ itself to avoid processing empty working copy commits
         let base = base_opt.unwrap_or("trunk()");
-        Ok((true, base.to_string(), revision.to_string(), false))
+        let target = format!("heads({}.. & (::@ | @::) & mutable() & ~@)", base);
+        Ok((true, base.to_string(), target, false))
     } else {
         // Single revision
         Ok((false, String::new(), revision.to_string(), false))
@@ -101,13 +105,13 @@ mod tests {
 
     #[test]
     fn test_all_mode_with_default_revision() {
-        // Test that --all mode works with default revision
+        // Test that --all mode finds the top of the stack
         let (use_range_mode, base_rev, target_rev, is_inclusive) =
             parse_revision_and_range(None, true, None).unwrap();
 
         assert!(use_range_mode);
         assert_eq!(base_rev, "trunk()");
-        assert_eq!(target_rev, "@-");
+        assert_eq!(target_rev, "heads(trunk().. & (::@ | @::) & mutable())");
         assert!(!is_inclusive);
     }
 
@@ -119,7 +123,7 @@ mod tests {
 
         assert!(use_range_mode);
         assert_eq!(base_rev, "main");
-        assert_eq!(target_rev, "@-");
+        assert_eq!(target_rev, "heads(main.. & (::@ | @::) & mutable())");
         assert!(!is_inclusive);
     }
 

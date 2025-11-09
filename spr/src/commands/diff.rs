@@ -12,7 +12,7 @@ use crate::{
     github::{
         PullRequest, PullRequestRequestReviewers, PullRequestState, PullRequestUpdate,
     },
-    message::{MessageSection, StackPrInfo, build_github_body, build_stack_section, validate_commit_message},
+    message::{MessageSection, StackPrInfo, build_stack_comment, validate_commit_message},
     output::{output, write_commit_title},
     utils::{parse_name_list, remove_all_parens, run_command},
 };
@@ -181,7 +181,7 @@ pub async fn diff(
         .await;
     }
 
-    // If this is a stack with multiple commits, update all PRs with correct stack info
+    // If this is a stack with multiple commits, post/update stack comments on all PRs
     // now that all PRs have been created and have their numbers
     if prepared_commits.len() > 1 && result.is_ok() {
         // Rebuild stack info with all the updated PR numbers
@@ -209,42 +209,16 @@ pub async fn diff(
             })
             .collect();
 
-        // Update each PR with the correct stack info
+        // Post/update stack comment on each PR
         for (prepared_commit, current_stack) in zip(prepared_commits.iter(), updated_stack_info.iter()) {
             if let Some(pr_number) = prepared_commit.pull_request_number {
-                let stack_section = build_stack_section(current_stack);
-                if !stack_section.is_empty() {
-                    // Get the current summary without stack info
-                    let base_summary = prepared_commit.message.get(&MessageSection::Summary)
-                        .map(|s| {
-                            // Remove any existing stack section (in case of re-running diff)
-                            if let Some(pos) = s.find("\n\n🔀") {
-                                s[..pos].to_string()
-                            } else if let Some(pos) = s.find("\n\n   🔀") {
-                                s[..pos].to_string()
-                            } else {
-                                s.clone()
-                            }
-                        })
-                        .unwrap_or_default();
+                let stack_comment = build_stack_comment(current_stack);
+                if !stack_comment.is_empty() {
+                    // Post or update the stack navigation comment
+                    let comment_result = gh.upsert_stack_comment(pr_number, &stack_comment).await;
 
-                    let updated_body = format!("{}{}", base_summary, stack_section);
-
-                    // Update the PR on GitHub
-                    let update_result = gh.update_pull_request(
-                        pr_number,
-                        crate::github::PullRequestUpdate {
-                            body: Some(build_github_body(&{
-                                let mut updated_message = prepared_commit.message.clone();
-                                updated_message.insert(MessageSection::Summary, updated_body);
-                                updated_message
-                            })),
-                            ..Default::default()
-                        }
-                    ).await;
-
-                    if let Err(e) = update_result {
-                        output("⚠️", &format!("Failed to update stack info for PR #{}: {}", pr_number, e))?;
+                    if let Err(e) = comment_result {
+                        output("⚠️", &format!("Failed to update stack comment for PR #{}: {}", pr_number, e))?;
                     }
                 }
             }
@@ -271,22 +245,13 @@ async fn diff_impl(
     local_commit: &mut crate::jj::PreparedCommit,
     master_base_oid: Oid,
     pull_request: Option<PullRequest>,
-    stack: &[StackPrInfo],
+    _stack: &[StackPrInfo],
 ) -> Result<()> {
     // Parsed commit message of the local commit
     let message = &mut local_commit.message;
 
-    // Add stack information to the message if this is part of a stack
-    // Append directly to Summary instead of using a separate Stack section
-    if !stack.is_empty() {
-        let stack_section = build_stack_section(stack);
-        if !stack_section.is_empty() {
-            let summary = message.get(&MessageSection::Summary)
-                .map(|s| s.clone())
-                .unwrap_or_default();
-            message.insert(MessageSection::Summary, format!("{}{}", summary, stack_section));
-        }
-    }
+    // Stack information will be added as a comment on the PR, not in the PR body
+    // (See post-processing section after main loop)
 
     // Check if the local commit is based directly on the master branch.
     let directly_based_on_master = local_commit.parent_oid == master_base_oid;
@@ -764,6 +729,7 @@ async fn diff_impl(
 
         message.insert(MessageSection::PullRequest, pull_request_url);
         local_commit.message_changed = true;
+        local_commit.pull_request_number = Some(pull_request_number);
 
         let result = gh
             .request_reviewers(pull_request_number, requested_reviewers)

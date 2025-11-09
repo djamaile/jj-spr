@@ -165,6 +165,51 @@ For more details on stacking, see the [documentation](./docs/user/stack.md).
 - **`jj spr close`** - Close a pull request
 - **`jj spr amend`** - Update local commit message with content from GitHub
 
+### Navigation Commands
+
+Navigate through your stack of changes efficiently:
+
+- **`jj spr up`** - Move to a child commit in the stack (away from trunk)
+- **`jj spr down`** - Move to the parent commit in the stack (towards trunk)
+- **`jj spr top`** - Jump to the top of the stack (furthest from trunk)
+- **`jj spr bottom`** - Jump to the bottom of the stack (closest to trunk)
+
+Example navigation workflow:
+```bash
+# Navigate to the bottom of your stack
+jj spr bottom
+
+# Move up one commit at a time
+jj spr up
+
+# Jump to the top
+jj spr top
+
+# Move down one commit
+jj spr down
+```
+
+### Sync Command
+
+After landing PRs, keep your stack in sync with trunk:
+
+- **`jj spr sync`** - Rebase your stack onto the latest trunk
+
+This command:
+1. Fetches the latest trunk from remote
+2. Identifies commits in your stack that need rebasing
+3. Rebases the entire stack onto the updated trunk
+4. Suggests running `jj spr diff --all` to update all PRs
+
+Example sync workflow:
+```bash
+# After landing some PRs, sync your stack
+jj spr sync
+
+# Update all PRs in the stack with new base
+jj spr diff --all
+```
+
 ### Command Options
 
 Most commands support revision selection:

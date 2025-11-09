@@ -215,7 +215,40 @@ pub struct StackPrInfo {
     pub is_current: bool,
 }
 
-/// Build a formatted stack section for PR description
+/// Build a formatted stack comment for PR comments
+/// Format: list-style with arrow indicator for current PR
+pub fn build_stack_comment(stack: &[StackPrInfo]) -> String {
+    if stack.len() <= 1 {
+        // No stack visualization needed for single PRs
+        return String::new();
+    }
+
+    let mut lines = vec!["This change is part of the following stack:".to_string(), "".to_string()];
+
+    for (idx, pr) in stack.iter().enumerate() {
+        // Add indentation based on position in stack (4 spaces per level)
+        let indent = "    ".repeat(idx);
+
+        let indicator = if pr.is_current { " ◀" } else { "" };
+
+        let pr_link = if let Some(number) = pr.number {
+            format!("#{}", number)
+        } else {
+            "(not created yet)".to_string()
+        };
+
+        let line = format!("{}- {}{}", indent, pr_link, indicator);
+        lines.push(line);
+    }
+
+    lines.push("".to_string());
+    lines.push("<sub>Change managed by devdjam.</sub>".to_string());
+    lines.push("<!-- gs:navigation comment -->".to_string());
+
+    lines.join("\n")
+}
+
+/// Build a formatted stack section for PR description (deprecated - use comments instead)
 /// Format similar to git-spice's stack visualization with indentation showing hierarchy
 pub fn build_stack_section(stack: &[StackPrInfo]) -> String {
     if stack.len() <= 1 {

@@ -544,6 +544,69 @@ impl GitHub {
                 .and_then(|commit| git2::Oid::from_str(&commit.oid).ok()),
         })
     }
+
+    /// Find an existing stack navigation comment on a PR
+    /// Returns the comment ID if found
+    pub async fn find_stack_comment(&self, pr_number: u64) -> Result<Option<u64>> {
+        let endpoint = format!(
+            "repos/{}/{}/issues/{}/comments",
+            self.config.owner, self.config.repo, pr_number
+        );
+
+        #[derive(serde::Deserialize)]
+        struct Comment {
+            id: u64,
+            body: String,
+        }
+
+        let comments: Vec<Comment> = self.run_gh_api(&endpoint).await?;
+
+        // Find comment with the stack navigation marker
+        Ok(comments
+            .iter()
+            .find(|c| c.body.contains("<!-- gs:navigation comment -->"))
+            .map(|c| c.id))
+    }
+
+    /// Create or update a stack navigation comment on a PR
+    pub async fn upsert_stack_comment(&self, pr_number: u64, body: &str) -> Result<()> {
+        if let Some(comment_id) = self.find_stack_comment(pr_number).await? {
+            // Update existing comment
+            let endpoint = format!(
+                "repos/{}/{}/issues/comments/{}",
+                self.config.owner, self.config.repo, comment_id
+            );
+
+            // Update the comment using gh API
+            let output = tokio::process::Command::new("gh")
+                .args(["api", "--method", "PATCH", &endpoint, "-f", &format!("body={}", body)])
+                .env("GH_HOST", &self.config.github_host)
+                .output()
+                .await
+                .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}", e)))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(Error::new(format!("Failed to update comment: {}", stderr)));
+            }
+        } else {
+            // Create new comment
+            let repo = format!("{}/{}", self.config.owner, self.config.repo);
+            let output = tokio::process::Command::new("gh")
+                .args(["pr", "comment", &pr_number.to_string(), "--repo", &repo, "--body", body])
+                .env("GH_HOST", &self.config.github_host)
+                .output()
+                .await
+                .map_err(|e| Error::new(format!("Failed to execute gh CLI: {}", e)))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(Error::new(format!("Failed to create comment: {}", stderr)));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
